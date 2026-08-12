@@ -3055,6 +3055,34 @@ def _rc_turn_text(game_name: str, user_id: str, display_name: str) -> str:
     )
 
 
+def _rc_player_turn_keyboard(game_name: str, user_id: str) -> InlineKeyboardMarkup:
+    """Inline roll button shown only while the player is allowed to roll."""
+    game_emoji = _rc_game_emoji(game_name)
+    return InlineKeyboardMarkup([[
+        success_btn(
+            f"{game_emoji} Send an emoji",
+            callback_data=f"player_roll_emoji_{user_id}",
+            icon_custom_emoji_id=CUSTOM_EMOJI_MAP.get(game_emoji),
+        )
+    ]])
+
+
+def _rc_same_values_text(
+    game_name: str,
+    user_id: str,
+    display_name: str,
+    value: int,
+) -> str:
+    """Build the Raika-style tie message for animated bot games."""
+    player_label = display_name or "Player"
+    return (
+        f"{_rc_tag(_rc_game_emoji(game_name))} "
+        f"{_rc_player_link(user_id, player_label)} and "
+        f"{_rc_tag('🤖')} {_rc_bot_link()} got the same values.\n\n"
+        f"Please roll again."
+    )
+
+
 def _rc_end_keyboard(game_name: str, dice_format: str, bet_amount: float,
                      mode_char: str) -> InlineKeyboardMarkup:
     """Build the compact, consistent post-round action row.
@@ -19857,7 +19885,7 @@ async def handle_bot_roll_turn(update, context: ContextTypes.DEFAULT_TYPE, user_
                 chat_id=chat_id,
                 text=_rc_turn_text(game_data.get('game_name', 'dice'), user_id, username),
                 parse_mode=ParseMode.HTML,
-                reply_markup=ReplyKeyboardRemove(),
+                reply_markup=_rc_player_turn_keyboard(game_data.get('game_name', 'dice'), user_id),
             )
             logger.info(f"[BOT_ROLL_DIAG] sent 'your turn' message to user={user_id}")
         else:
@@ -19945,9 +19973,7 @@ async def auto_player_roll_and_process(context, user_id: str, chat_id: int) -> N
     if player_total == bot_total:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"{_rc_tag('🤝')} <b>TIE</b>\n\n"
-                 f"Both scored <b>{player_total}</b>.\n"
-                 f"{_rc_tag('🔄')} Replaying round...",
+            text=_rc_same_values_text(game_name, user_id, username, player_total),
             parse_mode=ParseMode.HTML
         )
         game_data['player_round_rolls'] = 0
@@ -20129,7 +20155,7 @@ async def handle_bot_roll_turn_by_id(context, user_id: str, chat_id: int) -> Non
                 chat_id=chat_id,
                 text=_rc_turn_text(game_data.get('game_name', 'dice'), user_id, username),
                 parse_mode=ParseMode.HTML,
-                reply_markup=ReplyKeyboardRemove(),
+                reply_markup=_rc_player_turn_keyboard(game_data.get('game_name', 'dice'), user_id),
             )
         else:
             logger.info(f"[BOT_ROLL_BY_ID] skipped 'your turn' — game ended during sleep (user={user_id})")
@@ -21385,6 +21411,108 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 del user_states[f"{user_id}_amount_usd"]
             save_data()
             await handle_crypto_network_deposit_selection(query, context, crypto, network)
+    elif query.data.startswith("player_roll_emoji_"):
+        # The Raika-style "Send an emoji" control is an inline button on the
+        # turn message.  A tap is treated exactly like the player sending the
+        # matching Telegram animated dice manually.
+        roll_user_id = query.data.rsplit("_", 1)[-1]
+        if roll_user_id != str(query.from_user.id):
+            try:
+                await query.answer("❌ This is not your game!", show_alert=True)
+            except Exception:
+                pass
+            return
+
+        game_data = active_games.get(roll_user_id)
+        if not game_data or game_data.get("state") not in (
+            EmojiGameState.WAITING_PLAYER_ROLL,
+            "player_turn",
+        ):
+            try:
+                await query.answer("❌ It is not your turn.", show_alert=True)
+            except Exception:
+                pass
+            return
+
+        if game_data.get("auto_rolling_player") or game_data.get("bot_rolling_active"):
+            try:
+                await query.answer("⏳ Please wait for the current roll to finish.")
+            except Exception:
+                pass
+            return
+
+        game_data["auto_rolling_player"] = True
+        active_games[roll_user_id] = game_data
+        save_data()
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        chat_id = game_data.get("chat_id") or query.message.chat_id
+        chat_type = game_data.get("chat_type", "private")
+        dice_emoji = game_data.get("dice_emoji", DiceEmoji.DICE)
+        if hasattr(dice_emoji, "value"):
+            dice_emoji = dice_emoji.value
+
+        try:
+            roll_message = await asyncio.wait_for(
+                dealer_send_dice(
+                    chat_id=chat_id,
+                    emoji=dice_emoji,
+                    main_bot=context.bot,
+                    chat_type=chat_type,
+                    user_id=int(roll_user_id),
+                ),
+                timeout=20.0,
+            )
+            if not roll_message or not getattr(roll_message, "dice", None):
+                raise RuntimeError("animated player roll was not returned")
+
+            # The dealer may send the animation, but the callback author is the
+            # player whose roll is being processed.  Build the minimal update
+            # shape consumed by the existing dice router.
+            synthetic_message = SimpleNamespace(
+                dice=roll_message.dice,
+                from_user=query.from_user,
+                chat_id=chat_id,
+                chat=SimpleNamespace(type=chat_type),
+                forward_date=None,
+                forward_origin=None,
+                text=None,
+            )
+
+            async def _button_reply_text(text, **kwargs):
+                return await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    **kwargs,
+                )
+
+            synthetic_message.reply_text = _button_reply_text
+            synthetic_update = SimpleNamespace(
+                message=synthetic_message,
+                effective_user=query.from_user,
+                effective_chat=query.message.chat if query.message else None,
+            )
+            await handle_dice_message(synthetic_update, context)
+        except Exception as e:
+            logger.error(f"[PLAYER_ROLL_BUTTON] failed for user={roll_user_id}: {e}", exc_info=True)
+            if roll_user_id in active_games:
+                active_games[roll_user_id]["auto_rolling_player"] = False
+                save_data()
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="❌ The animated roll could not be sent. Please try again.",
+                )
+            except Exception:
+                pass
+        return
     elif query.data.startswith("bot_roll_start_") or query.data.startswith("player_roll_start_"):
         user_id = query.data.split("_")[-1]
         if user_id != str(query.from_user.id):
@@ -21424,7 +21552,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 chat_id=query.message.chat_id,
                 text=_rc_turn_text(game_name, str(query.from_user.id), username),
                 parse_mode=ParseMode.HTML,
-                reply_markup=ReplyKeyboardRemove(),
+                reply_markup=_rc_player_turn_keyboard(game_name, str(query.from_user.id)),
             )
         return
     elif query.data.startswith("dice_order_") or "_order_bot_" in query.data or "_order_player_" in query.data:
@@ -21500,7 +21628,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     chat_id=query.message.chat_id,
                     text=_rc_turn_text(game_name, user_id, username),
                     parse_mode=ParseMode.HTML,
-                    reply_markup=ReplyKeyboardRemove(),
+                    reply_markup=_rc_player_turn_keyboard(game_name, user_id),
                 )
             return
 
@@ -23148,18 +23276,16 @@ async def handle_sports_game_format_selection(query, context: ContextTypes.DEFAU
                 'bot_round_total': 0,
                 'round': 1,
                 'chat_id': query.message.chat_id,
+                'chat_type': query.message.chat.type,
+                'username': username,
                 'created_at': time.time()
             }
 
             if game_name == "predict":
-                # Predict uses MAIN BOT for rolls
+                # Predict uses MAIN BOT for rolls, but only the player gets a
+                # turn prompt.  Do not narrate the bot/dealer's turn.
                 start_message = (
-                    f"🔮 <b>Predict vs Bot Started!</b> 🔮\n\n"
-                    f"🔥 Player: {username}\n"
-                    f"💰 Bet: {format_balance_in_currency(bet_amount, user_currency)}\n"
-                    f"🔥 Format: {rolls} roll(s), first to {wins_needed} wins\n\n"
-                    f"🎮 <b>Round 1 - Bot's turn!</b>\n"
-                    f"Bot is rolling first..."
+                    f"{_rc_tag(_rc_game_emoji(game_name))} <b>Game started</b>"
                 )
                 await query.edit_message_text(start_message, parse_mode=ParseMode.HTML)
                 
@@ -23186,18 +23312,14 @@ async def handle_sports_game_format_selection(query, context: ContextTypes.DEFAU
                 
                 await context.bot.send_message(
                     chat_id=query.message.chat_id,
-                    text=f"<b>Bot rolled: {bot_total}</b>\n\n<b>{username}, your turn!</b>",
-                    parse_mode=ParseMode.HTML
+                    text=_rc_turn_text(game_name, user_id, username),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_rc_player_turn_keyboard(game_name, user_id),
                 )
             else:
                 # Other games use Dealer Bot
                 start_message = (
-                    f"{emoji} <b>{game_name.title()} vs Dealer 1 Started!</b> {emoji}\n\n"
-                    f"🔥 Player: {username}\n"
-                    f"💰 Bet: {format_balance_in_currency(bet_amount, user_currency)}\n"
-                    f"🔥 Format: {rolls} roll(s), first to {wins_needed} wins\n\n"
-                    f"🎮 <b>Round 1 - Dealer 1's turn!</b>\n"
-                    f"Dealer 1 is rolling first..."
+                    f"{_rc_tag(_rc_game_emoji(game_name))} <b>Game started</b>"
                 )
                 await query.edit_message_text(start_message, parse_mode=ParseMode.HTML)
                 await handle_bot_roll_turn(query, context, user_id)
@@ -33096,7 +33218,7 @@ async def handle_sports_dice_game(update: Update, context: ContextTypes.DEFAULT_
         # Tie → replay the round
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"🤝 <b>Tie! Both scored {player_total}. Replaying this round!</b>",
+            text=_rc_same_values_text(game_name, user_id, username_val, player_total),
             parse_mode=ParseMode.HTML
         )
         game_data['player_round_rolls'] = 0
@@ -33225,8 +33347,9 @@ async def handle_sports_dice_game(update: Update, context: ContextTypes.DEFAULT_
             save_data()
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"<b>{username_val}, your turn!</b>",
-            parse_mode=ParseMode.HTML
+            text=_rc_turn_text(game_name, user_id, username_val),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_rc_player_turn_keyboard(game_name, user_id),
         )
     return
 
@@ -33339,7 +33462,12 @@ async def handle_regular_dice_game(update: Update, context: ContextTypes.DEFAULT
         # Tie handling
         await context.bot.send_message(
             chat_id=chat_id, 
-            text=f"🤝 <b>Tie!</b> Both rolled {player_total_val}.\nRolling again...", 
+            text=_rc_same_values_text(
+                game_data.get('game_name', 'dice'),
+                user_id,
+                game_data.get('username', username),
+                player_total_val,
+            ),
             parse_mode=ParseMode.HTML
         )
         game_data['player_round_rolls'] = 0
